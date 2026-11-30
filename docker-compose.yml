@@ -2,20 +2,27 @@ services:
   asterisk:
     image: andrius/asterisk:latest
     container_name: robofang-telephony-gateway
-    restart: always
-    network_mode: host
+    restart: unless-stopped
+    # Explicit port mapping instead of network_mode: host.
+    # host networking is not supported for this image on Docker Desktop for
+    # Windows, so the previous config could never have worked on this machine.
+    ports:
+      - "5060:5060/udp" # SIP signalling
+      - "8088:8088/tcp" # ARI HTTP + WebSocket
+      - "10000-10100:10000-10100/udp" # RTP media (must match asterisk/rtp.conf)
     volumes:
       - ./asterisk/pjsip.conf:/etc/asterisk/pjsip.conf:ro
       - ./asterisk/extensions.conf:/etc/asterisk/extensions.conf:ro
       - ./asterisk/ari.conf:/etc/asterisk/ari.conf:ro
       - ./asterisk/modules.conf:/etc/asterisk/modules.conf:ro
-      # TTS WAVs written by telephony-mcp/audio.py → readable by ARI sound: URIs
-      # Container path must match ARI_SOUND_PREFIX = "telephony_tts" in ari_client.py
+      - ./asterisk/rtp.conf:/etc/asterisk/rtp.conf:ro
+      # The image ships http.conf with the HTTP server disabled, so ARI is
+      # unreachable without this mount.
+      - ./asterisk/http.conf:/etc/asterisk/http.conf:ro
+      # TTS WAVs written by telephony_mcp/audio.py -> readable by ARI sound: URIs
+      # Container path must match ASTERISK_SOUND_PREFIX in audio.py
       - ./audio/tts:/var/lib/asterisk/sounds/telephony_tts:ro
       # Pre-recorded fallback WAVs (optional, silence if missing)
       - ./audio/fallback:/var/lib/asterisk/sounds/telephony_fallback:ro
     environment:
       - ASTERISK_LOG_LEVEL=3
-    # network_mode: host simplifies RTP port handling for local/internal trunks.
-    # For production with a remote SIP provider, remove host mode and expose
-    # UDP 5060 (SIP) and the RTP range (e.g. 10000-20000) explicitly.
