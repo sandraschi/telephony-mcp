@@ -33,5 +33,10 @@ target-version = "py311"
 select = ["E", "W", "F", "I", "B", "UP"]
 ignore = ["E501"]
 
+[tool.pytest.ini_options]
+pythonpath = ["src", "tests"]
+testpaths = ["tests"]
+addopts = "-q"
+
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "ruff>=0.16.0,<0.17"]

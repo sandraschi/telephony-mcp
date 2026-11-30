@@ -124,6 +124,7 @@ Frame size:   160 bytes = 20ms of audio (standard for webrtcvad)
 
 ```python
 import webrtcvad
+
 vad = webrtcvad.Vad(aggressiveness=2)  # 0-3, 3=most aggressive
 # frame must be exactly 10/20/30ms of 8kHz slin16 = 160/320/480 bytes
 is_speech = vad.is_speech(frame_bytes, sample_rate=8000)
