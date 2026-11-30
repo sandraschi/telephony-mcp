@@ -21,3 +21,8 @@ logs/
 *.bak.*
 webapp/frontend/src/*.bak
 webapp/backend/*.bak
+
+# Generated TTS output. audio/fallback/ IS tracked: it is the offline
+# degradation path and must exist on a fresh clone.
+audio/tts/
+audio/tts/*.wav
