@@ -13,7 +13,7 @@ import aiohttp
 from conftest import requires_ari
 
 from telephony_mcp.ari_client import ARIClient
-from telephony_mcp.audio import asterisk_sound_id, synthesize_wav
+from telephony_mcp.audio import asterisk_sound_id
 
 
 @requires_ari
@@ -44,19 +44,28 @@ def test_call_and_play_completes_against_local_echo(ari_config):
 
     This is the test the repo never had. It is what proves the ARI path works
     rather than that the code merely imports.
+
+    Uses the tracked fallback WAV rather than calling speech-mcp, so the test is
+    about ARI only and cannot flake on a slow or busy TTS backend.
     """
 
     async def _run() -> dict:
-        wav = await synthesize_wav("Dies ist ein Testanruf der Telefonzentrale.", "test")
-        assert wav is not None, "no audio produced by speech-mcp or fallback"
-        assert wav.exists()
-        assert asterisk_sound_id(wav).startswith("telephony_tts/")
+        from telephony_mcp.audio import AUDIO_SHARE, FALLBACK_DIR
+
+        source = FALLBACK_DIR / "test.wav"
+        assert source.exists(), f"tracked fallback audio missing at {source}"
+        AUDIO_SHARE.mkdir(parents=True, exist_ok=True)
+        wav = AUDIO_SHARE / "pytest_live.wav"
+        wav.write_bytes(source.read_bytes())
+        assert asterisk_sound_id(wav) == "telephony_tts/pytest_live"
 
         async with ARIClient(
             ari_config["url"],
             ari_config["user"],
             ari_config["password"],
             ari_config["app"],
+            answer_timeout=10,
+            playback_timeout=15,
         ) as ari:
             return await ari.call_and_play("Local/echo@test", wav, caller_id="pytest")
 
@@ -96,3 +105,33 @@ def test_sound_file_visible_inside_container():
         ],
         check=True,
     )
+
+
+@requires_ari
+def test_stasis_wait_honours_its_timeout(ari_config):
+    """Regression: a channel that never enters Stasis must not hang forever.
+
+    Two bugs are covered here:
+    1. The old loop checked its deadline inside `async for msg in ws:`, so with
+       no incoming event it blocked indefinitely and ignored answer_timeout.
+    2. The socket was opened after originate, so a fast channel's StasisStart
+       was missed entirely and reported as an unanswered call.
+    """
+    import time
+
+    async def _run() -> tuple[bool, float]:
+        async with ARIClient(
+            ari_config["url"],
+            ari_config["user"],
+            ari_config["password"],
+            ari_config["app"],
+            answer_timeout=2,
+        ) as ari:
+            async with ari._session.ws_connect(ari._events_url()) as ws:
+                started = time.monotonic()
+                result = await ari._await_stasis_start(ws, "no-such-channel-12345")
+                return result, time.monotonic() - started
+
+    result, elapsed = asyncio.run(_run())
+    assert result is False
+    assert elapsed < 8, f"timeout not honoured: waited {elapsed:.1f}s for a 2s budget"
