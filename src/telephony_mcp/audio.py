@@ -22,21 +22,23 @@ import logging
 import os
 import shutil
 from pathlib import Path
+from typing import Any
 
 import aiohttp
 
 logger = logging.getLogger(__name__)
 
+# Repo root: this file is <repo>/src/telephony_mcp/audio.py, so three parents up.
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
 # Where synthesized WAVs land - must be mounted into the Asterisk container.
 # Map container path /var/lib/asterisk/sounds/telephony_tts -> this host dir.
-AUDIO_SHARE = Path(
-    os.getenv(
-        "TELEPHONY_AUDIO_SHARE",
-        str(Path(__file__).parent.parent.parent.parent / "audio" / "tts"),
-    )
-)
+AUDIO_SHARE = Path(os.getenv("TELEPHONY_AUDIO_SHARE", str(REPO_ROOT / "audio" / "tts")))
 
-FALLBACK_DIR = Path(__file__).parent.parent.parent.parent / "audio" / "fallback"
+# Pre-recorded degradation audio. Previously derived with four parent hops,
+# which landed one directory ABOVE the repo, so the fallback never resolved and
+# every TTS failure produced a silent call.
+FALLBACK_DIR = Path(os.getenv("TELEPHONY_FALLBACK_DIR", str(REPO_ROOT / "audio" / "fallback")))
 
 # speech-mcp backend. Port 10909 per mcp-central-docs/operations/WEBAPP_PORTS.md.
 # The previous default (10918) belonged to fleetwatcher-mcp, so every TTS call
@@ -62,6 +64,30 @@ def asterisk_sound_id(wav_path: Path) -> str:
     Example: ``sound:telephony_tts/general_9f2c1a4b``
     """
     return f"telephony_tts/{wav_path.stem}"
+
+
+async def probe_tts(base_url: str | None = None, timeout: float = 4.0) -> dict[str, Any]:
+    """Check whether the speech-mcp TTS backend is reachable.
+
+    Returns ``{"reachable": bool, ...}``. Used by telephony_status so readiness
+    is measured rather than assumed.
+    """
+    base = (base_url or SPEECHOPS_BASE).rstrip("/")
+    try:
+        client_timeout = aiohttp.ClientTimeout(total=timeout)
+        async with aiohttp.ClientSession(timeout=client_timeout) as session:
+            async with session.get(f"{base}/health") as resp:
+                return {
+                    "reachable": resp.status == 200,
+                    "http_status": resp.status,
+                    "base_url": base,
+                }
+    except Exception as e:
+        return {
+            "reachable": False,
+            "base_url": base,
+            "error": f"{type(e).__name__}: {e}",
+        }
 
 
 async def synthesize_wav(text: str, script_type: str = "emergency") -> Path | None:

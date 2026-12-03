@@ -9,6 +9,8 @@ from typing import Any
 from fastmcp import Context, FastMCP
 from fastmcp.server import create_proxy
 
+from telephony_mcp.ari_client import probe_ari
+from telephony_mcp.audio import FALLBACK_DIR, probe_tts
 from telephony_mcp.contacts import (
     add_contact as _add_contact,
 )
@@ -293,31 +295,75 @@ async def remove_contact(name: str, ctx: Context) -> dict[str, Any]:
 
 @mcp.tool()
 async def telephony_status(ctx: Context) -> dict[str, Any]:
-    """
-    Return current telephony configuration, provider readiness, and audit stats.
+    """Return telephony configuration, measured readiness, and audit statistics.
 
-    Returns:
-        dict with provider, config (redacted), ready flag, call statistics, contact count.
+    Readiness is measured, not assumed. The previous implementation returned
+    ``ready: True`` for the Asterisk provider without contacting anything, so a
+    stopped container still reported ready.
+
+    ## Return Format
+    dict with ``provider``, ``ready`` (calls can be placed), ``audio_ready``
+    (TTS reachable or a tracked fallback WAV exists), ``degraded``, ``checks``
+    (per-dependency probe results), ``config`` (secrets redacted), ``stats``,
+    and ``contact_count``.
+
+    ## Examples
+    - ``telephony_status()`` returns ``ready: false`` with
+      ``checks.ari.error`` when the container is down.
+    - ``telephony_status()`` returns ``ready: true, degraded: true`` when ARI
+      answers but speech-mcp is unreachable and fallback audio is present.
     """
     provider_name = os.getenv("TELEPHONY_PROVIDER", "asterisk").lower()
+    checks: dict[str, Any] = {}
+    config: dict[str, Any] = {}
+    ready = False
+    audio_ready = False
+
     if provider_name == "twilio":
-        ready = bool(
-            os.getenv("TWILIO_ACCOUNT_SID")
-            and os.getenv("TWILIO_AUTH_TOKEN")
-            and os.getenv("TWILIO_FROM_NUMBER")
-        )
+        sid = os.getenv("TWILIO_ACCOUNT_SID")
+        token = os.getenv("TWILIO_AUTH_TOKEN")
+        from_number = os.getenv("TWILIO_FROM_NUMBER")
+        missing = [
+            name
+            for name, value in (
+                ("TWILIO_ACCOUNT_SID", sid),
+                ("TWILIO_AUTH_TOKEN", token),
+                ("TWILIO_FROM_NUMBER", from_number),
+            )
+            if not value
+        ]
+        checks["credentials"] = {"ok": not missing, "missing": missing}
+        ready = not missing
+        audio_ready = ready
         config = {
-            "TWILIO_ACCOUNT_SID": "set" if os.getenv("TWILIO_ACCOUNT_SID") else "missing",
-            "TWILIO_AUTH_TOKEN": "set" if os.getenv("TWILIO_AUTH_TOKEN") else "missing",
-            "TWILIO_FROM_NUMBER": os.getenv("TWILIO_FROM_NUMBER", "missing"),
+            "TWILIO_ACCOUNT_SID": "set" if sid else "missing",
+            "TWILIO_AUTH_TOKEN": "set" if token else "missing",
+            "TWILIO_FROM_NUMBER": from_number or "missing",
         }
     else:
-        ready = True
+        ari_url = os.getenv("ASTERISK_ARI_URL", "http://localhost:8088/ari")
+        ari_user = os.getenv("ASTERISK_ARI_USER", "robofang")
+        ari_pass = os.getenv("ASTERISK_ARI_PASS", "robofang_pass")
+
+        ari_check = await probe_ari(ari_url, ari_user, ari_pass)
+        tts_check = await probe_tts()
+        fallback_present = FALLBACK_DIR.is_dir() and any(FALLBACK_DIR.glob("*.wav"))
+
+        checks["ari"] = ari_check
+        checks["tts"] = tts_check
+        checks["fallback_audio"] = {"present": fallback_present}
+
+        ready = bool(ari_check.get("reachable"))
+        audio_ready = bool(tts_check.get("reachable")) or fallback_present
         config = {
-            "ASTERISK_ARI_URL": os.getenv("ASTERISK_ARI_URL", "http://localhost:8088/ari"),
-            "ASTERISK_ARI_USER": os.getenv("ASTERISK_ARI_USER", "robofang"),
-            "ASTERISK_ARI_PASS": "set" if os.getenv("ASTERISK_ARI_PASS") else "default",
-            "SPEECHOPS_BASE_URL": os.getenv("SPEECHOPS_BASE_URL", "http://localhost:10918"),
+            "ASTERISK_ARI_URL": ari_url,
+            "ASTERISK_ARI_USER": ari_user,
+            "ASTERISK_ARI_PASS": "set" if ari_pass else "missing",
+            "ASTERISK_OUTBOUND_ENDPOINT": os.getenv(
+                "ASTERISK_OUTBOUND_ENDPOINT", "provider-endpoint"
+            ),
+            "SPEECHOPS_BASE_URL": os.getenv("SPEECHOPS_BASE_URL", "http://localhost:10909"),
+            "SPEECHOPS_TTS_PROVIDER": os.getenv("SPEECHOPS_TTS_PROVIDER", "windows"),
         }
 
     stats = await get_stats()
@@ -325,6 +371,9 @@ async def telephony_status(ctx: Context) -> dict[str, Any]:
     return {
         "provider": provider_name,
         "ready": ready,
+        "audio_ready": audio_ready,
+        "degraded": ready and not audio_ready,
+        "checks": checks,
         "config": config,
         "stats": stats,
         "contact_count": len(contacts),

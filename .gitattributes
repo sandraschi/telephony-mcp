@@ -1,0 +1,26 @@
+# Fleet standard: normalise line endings to LF in the repository.
+# See mcp-central-docs/standards (LF only for all *craft*/MCP repos).
+* text=auto eol=lf
+
+# Binary assets must never be line-ending converted.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.wav binary
+*.mp3 binary
+*.ogg binary
+*.exe binary
+*.dll binary
+*.mcpb binary
+*.zip binary
+*.pdb binary
+
+# Windows double-click launchers keep CRLF so cmd.exe parses them correctly.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# PowerShell and everything else use LF.
+*.ps1 text eol=lf
+*.psm1 text eol=lf
