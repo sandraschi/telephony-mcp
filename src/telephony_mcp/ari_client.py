@@ -31,6 +31,45 @@ ANSWER_TIMEOUT = int(__import__("os").getenv("ARI_ANSWER_TIMEOUT_S", "30"))
 PLAYBACK_TIMEOUT = int(__import__("os").getenv("ARI_PLAYBACK_TIMEOUT_S", "60"))
 
 
+async def probe_ari(
+    base_url: str,
+    user: str,
+    password: str,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Check ARI reachability and auth without opening a call.
+
+    Returns a dict with ``reachable`` (bool) plus ``version`` on success or
+    ``http_status``/``error`` on failure. Used by telephony_status so that
+    readiness reflects reality instead of always reporting True.
+    """
+    url = f"{base_url.rstrip('/')}/asterisk/info"
+    auth = aiohttp.BasicAuth(user, password)
+    try:
+        client_timeout = aiohttp.ClientTimeout(total=timeout)
+        async with aiohttp.ClientSession(auth=auth, timeout=client_timeout) as session:
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    return {
+                        "reachable": False,
+                        "http_status": resp.status,
+                        "error": (
+                            "ARI rejected credentials"
+                            if resp.status == 401
+                            else f"ARI returned HTTP {resp.status}"
+                        ),
+                    }
+                data = await resp.json()
+                system = data.get("system", {}) if isinstance(data, dict) else {}
+                return {
+                    "reachable": True,
+                    "http_status": 200,
+                    "version": system.get("version"),
+                }
+    except Exception as e:
+        return {"reachable": False, "error": f"{type(e).__name__}: {e}"}
+
+
 class ARIClient:
     """
     Minimal async ARI client for outbound emergency call lifecycle.
@@ -40,10 +79,22 @@ class ARIClient:
             result = await ari.call_and_play(endpoint, wav_path)
     """
 
-    def __init__(self, base_url: str, user: str, password: str, app_name: str):
+    def __init__(
+        self,
+        base_url: str,
+        user: str,
+        password: str,
+        app_name: str,
+        answer_timeout: float | None = None,
+        playback_timeout: float | None = None,
+    ):
         self.base_url = base_url.rstrip("/")
         self.auth = aiohttp.BasicAuth(user, password)
         self.app_name = app_name
+        # Per-instance so a stuck call cannot block an MCP tool for the full
+        # default budget, and so tests can bound them tightly.
+        self.answer_timeout = ANSWER_TIMEOUT if answer_timeout is None else answer_timeout
+        self.playback_timeout = PLAYBACK_TIMEOUT if playback_timeout is None else playback_timeout
         self._session: aiohttp.ClientSession | None = None
 
     async def __aenter__(self):
@@ -75,40 +126,50 @@ class ARIClient:
             caller_id: CLI presented to recipient.
 
         Returns:
-            dict with success, call_id, duration_s, error.
+            dict with success, call_id, audio_played, error.
+
+        The events WebSocket is opened BEFORE originating. Previously it was
+        opened afterwards, so a channel that entered Stasis immediately (any
+        Local/ or fast-answering endpoint) emitted StasisStart before the
+        subscription existed and the call was reported as unanswered.
         """
-        channel_id = await self._originate(endpoint, caller_id)
-        if not channel_id:
-            return {"success": False, "error": "ARI originate failed"}
-
         try:
-            answered = await self._wait_for_stasis_start(channel_id)
-            if not answered:
-                return {
-                    "success": False,
-                    "call_id": channel_id,
-                    "error": f"No answer within {ANSWER_TIMEOUT}s",
-                }
+            async with self._session.ws_connect(self._events_url()) as ws:
+                channel_id = await self._originate(endpoint, caller_id)
+                if not channel_id:
+                    return {"success": False, "error": "ARI originate failed"}
 
-            await self._answer(channel_id)
+                try:
+                    answered = await self._await_stasis_start(ws, channel_id)
+                    if not answered:
+                        return {
+                            "success": False,
+                            "call_id": channel_id,
+                            "error": f"No answer within {self.answer_timeout}s",
+                        }
 
-            played = False
-            if wav_path and wav_path.exists():
-                sound_id = f"{ARI_SOUND_PREFIX}/{wav_path.stem}"
-                played = await self._play_and_wait(channel_id, sound_id)
+                    await self._answer(channel_id)
 
-            await self._hangup(channel_id)
-            return {
-                "success": True,
-                "call_id": channel_id,
-                "audio_played": played,
-                "mode": "asterisk",
-            }
+                    played = False
+                    if wav_path and wav_path.exists():
+                        sound_id = f"{ARI_SOUND_PREFIX}/{wav_path.stem}"
+                        played = await self._play_and_wait(channel_id, sound_id)
 
+                    await self._hangup(channel_id)
+                    return {
+                        "success": True,
+                        "call_id": channel_id,
+                        "audio_played": played,
+                        "mode": "asterisk",
+                    }
+
+                except Exception as e:
+                    logger.error(f"ARI call lifecycle error on {channel_id}: {e}")
+                    await self._hangup(channel_id)
+                    return {"success": False, "call_id": channel_id, "error": str(e)}
         except Exception as e:
-            logger.error(f"ARI call lifecycle error on {channel_id}: {e}")
-            await self._hangup(channel_id)
-            return {"success": False, "call_id": channel_id, "error": str(e)}
+            logger.error(f"ARI events subscription failed: {e}")
+            return {"success": False, "error": f"ARI events subscription failed: {e}"}
 
     # ------------------------------------------------------------------
     # ARI REST helpers
@@ -165,7 +226,7 @@ class ARIClient:
 
         # Poll for PlaybackFinished
         poll_url = f"{self.base_url}/playbacks/{playback_id}"
-        deadline = asyncio.get_event_loop().time() + PLAYBACK_TIMEOUT
+        deadline = asyncio.get_event_loop().time() + self.playback_timeout
         while asyncio.get_event_loop().time() < deadline:
             await asyncio.sleep(1)
             try:
@@ -186,7 +247,7 @@ class ARIClient:
             except Exception as e:
                 logger.warning(f"ARI playback poll error: {e}")
 
-        logger.warning(f"ARI playback {playback_id} timed out after {PLAYBACK_TIMEOUT}s")
+        logger.warning(f"ARI playback {playback_id} timed out after {self.playback_timeout}s")
         return False
 
     async def _hangup(self, channel_id: str) -> None:
@@ -198,42 +259,63 @@ class ARIClient:
             logger.warning(f"ARI hangup error: {e}")
 
     # ------------------------------------------------------------------
-    # ARI WebSocket - wait for StasisStart
+    # ARI WebSocket - events
     # ------------------------------------------------------------------
 
-    async def _wait_for_stasis_start(self, channel_id: str) -> bool:
-        """
-        Open ARI events WebSocket and wait for StasisStart on our channel_id.
-        Returns True on answer, False on timeout or channel disappearing.
-        """
-        # Convert http(s) → ws(s)
+    def _events_url(self) -> str:
+        """Build the ARI events WebSocket URL for this application."""
         ws_base = self.base_url.replace("https://", "wss://").replace("http://", "ws://")
-        ws_url = (
+        return (
             f"{ws_base}/events?app={self.app_name}&api_key={self.auth.login}:{self.auth.password}"
         )
 
-        try:
-            async with self._session.ws_connect(ws_url) as ws:
-                deadline = asyncio.get_event_loop().time() + ANSWER_TIMEOUT
-                async for msg in ws:
-                    if asyncio.get_event_loop().time() > deadline:
-                        logger.warning(f"StasisStart timeout for {channel_id}")
-                        return False
-                    if msg.type == aiohttp.WSMsgType.TEXT:
-                        event = json.loads(msg.data)
-                        etype = event.get("type", "")
-                        echan = event.get("channel", {}).get("id", "")
-                        if etype == "StasisStart" and echan == channel_id:
-                            logger.info(f"StasisStart received for {channel_id}")
-                            return True
-                        if (
-                            etype in ("ChannelDestroyed", "ChannelHangupRequest")
-                            and echan == channel_id
-                        ):
-                            logger.info(f"Channel {channel_id} destroyed before answer")
-                            return False
-        except Exception as e:
-            logger.error(f"ARI WebSocket error waiting for StasisStart: {e}")
-            return False
+    async def _await_stasis_start(self, ws, channel_id: str) -> bool:
+        """
+        Wait for StasisStart for `channel_id` on an already-open events socket.
 
-        return False
+        Returns True on entry into Stasis, False on timeout or channel loss.
+
+        The socket must be opened before the channel is originated. Opening it
+        afterwards races: a channel that enters Stasis immediately fires
+        StasisStart before the subscription exists, and the event is lost.
+
+        Uses an explicit receive timeout. A deadline checked inside
+        `async for msg in ws:` never fires when no event arrives, which is what
+        previously let a stuck call block forever.
+        """
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + self.answer_timeout
+
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                logger.warning(f"StasisStart timeout for {channel_id}")
+                return False
+
+            try:
+                msg = await asyncio.wait_for(ws.receive(), timeout=remaining)
+            except TimeoutError:
+                logger.warning(f"StasisStart timeout for {channel_id}")
+                return False
+
+            if msg.type in (
+                aiohttp.WSMsgType.CLOSED,
+                aiohttp.WSMsgType.CLOSING,
+                aiohttp.WSMsgType.ERROR,
+            ):
+                logger.warning(f"ARI events socket closed before StasisStart ({channel_id})")
+                return False
+
+            if msg.type != aiohttp.WSMsgType.TEXT:
+                continue
+
+            event = json.loads(msg.data)
+            etype = event.get("type", "")
+            echan = event.get("channel", {}).get("id", "")
+
+            if etype == "StasisStart" and echan == channel_id:
+                logger.info(f"StasisStart received for {channel_id}")
+                return True
+            if etype in ("ChannelDestroyed", "ChannelHangupRequest") and echan == channel_id:
+                logger.info(f"Channel {channel_id} destroyed before answer")
+                return False
