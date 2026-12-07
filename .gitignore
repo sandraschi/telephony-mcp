@@ -26,3 +26,7 @@ webapp/backend/*.bak
 # degradation path and must exist on a fresh clone.
 audio/tts/
 audio/tts/*.wav
+
+# editor and agent backup files
+*.bak-*
+*.bak_*
