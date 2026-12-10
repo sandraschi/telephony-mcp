@@ -326,7 +326,7 @@ Asterisk REST Interface (ARI) provides a RESTful API for controlling Asterisk PB
 
 ### ARI Configuration Requirements
 
-In ri.conf:
+In ari.conf:
 `
 [general]
 enabled = yes
