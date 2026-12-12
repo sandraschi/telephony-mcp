@@ -144,6 +144,26 @@ def test_synthesize_falls_back_when_speech_unreachable(monkeypatch, tmp_path):
     assert out.read_bytes() == b"RIFF-fallback-audio"
 
 
+def test_directories_resolve_inside_the_repo():
+    """Regression guard: FALLBACK_DIR once resolved to the parent of the repo."""
+    from telephony_mcp.audio import FALLBACK_DIR, REPO_ROOT
+
+    assert (REPO_ROOT / "src" / "telephony_mcp" / "audio.py").exists(), (
+        f"REPO_ROOT is wrong: {REPO_ROOT}"
+    )
+    assert str(FALLBACK_DIR).startswith(str(REPO_ROOT)), (
+        f"FALLBACK_DIR escapes the repo: {FALLBACK_DIR}"
+    )
+    assert FALLBACK_DIR.name == "fallback"
+
+
+def test_fallback_dir_contains_tracked_audio():
+    from telephony_mcp.audio import FALLBACK_DIR
+
+    wavs = sorted(p.name for p in FALLBACK_DIR.glob("*.wav"))
+    assert wavs, f"no fallback WAVs in {FALLBACK_DIR}; degradation would be silent"
+
+
 def test_synthesize_returns_none_without_speech_or_fallback(monkeypatch, tmp_path):
     import asyncio
 
